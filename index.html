@@ -660,7 +660,7 @@ const idb=(st,mode,fn)=>IDB().then(d=>new Promise((ok,ng)=>{const t=d.transactio
 const refReady=()=>OFFLINE||!!db;
 async function loadRefs(){if(refsLoaded||!OFFLINE)return;try{const a=await idb('refs','readonly',s=>s.getAll());for(const r of a||[])REFS[r.id]=r}catch(e){console.warn('idb',e)}refsLoaded=true}
 async function saveRef(r){r.at=Date.now();REFS[r.id]=r;if(OFFLINE)return idb('refs','readwrite',s=>s.put(r));return db.doc(`data/users/${uid}/ref-${r.id}`).set({kind:'ref',...r})}
-async function delFile(a){if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}delete ATT[a.aid];try{if(OFFLINE)await idb('files','readwrite',s=>s.delete(a.aid));else await db.doc(`data/users/${uid}/att-${a.aid}`).delete()}catch(e){}}
+async function delFile(a){if(a.tmp){delete TMP[a.aid];if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}return}if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}delete ATT[a.aid];try{if(OFFLINE)await idb('files','readwrite',s=>s.delete(a.aid));else await db.doc(`data/users/${uid}/att-${a.aid}`).delete()}catch(e){}}
 async function delRef(r){delete REFS[r.id];for(const a of r.files||[])await delFile(a);if(OFFLINE)return idb('refs','readwrite',s=>s.delete(r.id));return db.doc(`data/users/${uid}/ref-${r.id}`).delete()}
 async function putRefFile(f){
  const isImg=f.type.startsWith('image/');
@@ -671,17 +671,66 @@ async function putRefFile(f){
   const a={aid:newId(),name:f.name.slice(0,80),type,size:blob.size};
   await idb('files','readwrite',s=>s.put({aid:a.aid,blob}));return a}
  let data;if(isImg)data=await shrink(f);
- else{if(f.size>180000)throw {msg:`${f.name} は大きすぎます（このページでは180KBまで。スマホ版なら30MBまで保存できます）`};data=await readAs(f,'readAsDataURL')}
+ else{if(f.size>180000){if(canClean()&&/pdf/.test(f.type)&&f.size<=30e6){const a={aid:newId(),name:f.name.slice(0,80),type:'application/pdf',size:f.size,tmp:true};TMP[a.aid]=f;return a}throw {msg:`${f.name} は大きすぎます（このページでは180KBまで。スマホ版なら30MBまで保存できます）`}}data=await readAs(f,'readAsDataURL')}
  const a={aid:newId(),name:f.name.slice(0,80),type:isImg?'image/jpeg':(f.type||'application/octet-stream')};
  await db.doc(`data/users/${uid}/att-${a.aid}`).set({data});ATT[a.aid]=data;return a}
 function shrinkTo(file,m,q){return new Promise((ok,ng)=>{const u=URL.createObjectURL(file);const im=new Image();im.onload=()=>{const sc=Math.min(1,m/Math.max(im.width,im.height));const c=document.createElement('canvas');c.width=im.width*sc|0;c.height=im.height*sc|0;c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);ok(c.toDataURL('image/jpeg',q))};im.onerror=e=>{URL.revokeObjectURL(u);ng(e)};im.src=u})}
-async function refUrl(a){if(!OFFLINE)return getAtt(a);if(RURL[a.aid])return RURL[a.aid];try{const x=await idb('files','readonly',s=>s.get(a.aid));if(x&&x.blob)return RURL[a.aid]=URL.createObjectURL(x.blob)}catch(e){}return null}
+async function refUrl(a){if(TMP[a.aid])return RURL[a.aid]||(RURL[a.aid]=URL.createObjectURL(TMP[a.aid]));if(!OFFLINE)return getAtt(a);if(RURL[a.aid])return RURL[a.aid];try{const x=await idb('files','readonly',s=>s.get(a.aid));if(x&&x.blob)return RURL[a.aid]=URL.createObjectURL(x.blob)}catch(e){}return null}
 async function openRefFile(a){const u=await refUrl(a);if(!u)return toast('ファイルを読み込めませんでした');
  if(OFFLINE){const l=document.createElement('a');l.href=u;l.target='_blank';l.rel='noopener';if(!/pdf|image|text/.test(a.type))l.download=a.name;document.body.appendChild(l);l.click();l.remove();return}
  try{const b=await (await fetch(u)).blob();await saveFile({filename:a.name,data:b});toast('ファイルを保存しました')}catch(e){toast(e&&e.code==='declined'?'保存をキャンセルしました':'ファイルを保存できませんでした')}}
 const fileIcon=a=>/pdf/.test(a.type)?'📕':/image/.test(a.type)?'🖼':/text|csv|markdown/.test(a.type)?'📝':'📄';
 const fmtSize=n=>n==null?'':n>1e6?(n/1e6).toFixed(1)+'MB':Math.max(1,n/1e3|0)+'KB';
 const safeUrl=u=>/^https?:\/\//i.test(u||'')?u:'';
+const TMP={};const canClean=()=>!OFFLINE&&!!sample;const cleanable=a=>a&&(a.type.startsWith('image/')||/pdf/.test(a.type));
+async function fileBlob(a){if(TMP[a.aid])return TMP[a.aid];const u=await refUrl(a);return u?(await fetch(u)).blob():null}
+async function pdfLib(){if(!window.pdfjsLib)await loadScript('lib/pdf.min.js');pdfjsLib.GlobalWorkerOptions.workerSrc='lib/pdf.worker.min.js';return pdfjsLib}
+async function pdfRead(blob,maxImg){const L=await pdfLib();const doc=await L.getDocument({data:new Uint8Array(await blob.arrayBuffer()),cMapUrl:'lib/cmaps/',cMapPacked:true,isEvalSupported:false}).promise;
+ const texts=[],imgs=[];const n=Math.min(doc.numPages,40);
+ for(let i=1;i<=n;i++){const pg=await doc.getPage(i);try{const tc=await pg.getTextContent();texts.push(tc.items.map(x=>x.str+(x.hasEOL?'\n':'')).join(''))}catch(e){texts.push('')}
+  if(imgs.length<maxImg){const v0=pg.getViewport({scale:1});const v=pg.getViewport({scale:Math.min(2.5,1500/Math.max(v0.width,v0.height))});const c=document.createElement('canvas');c.width=v.width|0;c.height=v.height|0;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);await pg.render({canvasContext:x,viewport:v}).promise;imgs.push(await new Promise(ok=>c.toBlob(ok,'image/jpeg',.85)))}}
+ return {pages:doc.numPages,read:n,texts,imgs}}
+async function cleanRef(r,box){
+ const src=(r.files||[]).filter(cleanable);if(!src.length)return false;
+ const say=t=>{box.innerHTML=`<p class="note"><span class="spin"></span> ${esc(t)}</p>`};
+ say('写真・PDFを読み込んでいます…');
+ let lim=null;try{lim=await sample.limits()}catch(e){}const MAXI=lim&&lim.images?8:0;
+ const imgs=[],texts=[],notes=[];
+ for(const a of src){const b=await fileBlob(a);if(!b){notes.push(`${a.name}（読み込めませんでした）`);continue}
+  if(a.type.startsWith('image/')){if(imgs.length<MAXI)imgs.push(b);else notes.push(`${a.name}（写真が多いため省略）`)}
+  else{try{const d=await pdfRead(b,Math.max(0,MAXI-imgs.length));imgs.push(...d.imgs);const t=d.texts.map((x,i)=>x.trim()?`--- ${i+1}ページ ---\n${x.trim()}`:'').filter(Boolean).join('\n');if(t)texts.push(`【${a.name}・全${d.pages}ページ${d.pages>d.read?`（最初の${d.read}ページのみ）`:''}】\n${t}`);if(d.pages>d.imgs.length&&!t)notes.push(`${a.name}（画像として読めたのは最初の${d.imgs.length}ページ）`)}catch(e){console.warn(e);notes.push(`${a.name}（PDFを開けませんでした）`)}}}
+ if(!imgs.length&&!texts.length){box.innerHTML='<p class="warn">資料の中身を読み取れませんでした。</p>';return false}
+ const prompt=`あなたは臨床検査技師国家試験をめざす学生の勉強を手伝う講師です。学生が保存した資料（授業の板書やプリントの写真、PDF）を、あとで見返しやすい「きれいなノート」に作り直してください。
+
+資料のタイトル：${r.title||'（なし）'}
+分野：${r.c>=0&&FIELDS[r.c]?FIELDS[r.c].n:'その他・全般'}
+${r.memo?`学生のメモ：\n${r.memo}\n`:''}
+${texts.length?`PDFから取り出した文字（レイアウトが崩れていることがあります。添付のページ画像と照らし合わせてください）：\n${texts.join('\n\n').slice(0,40000)}\n`:''}
+画像：${imgs.length}枚を添付しています（板書・プリントの写真、またはPDFのページ）。
+
+作り方：
+- 資料に書かれている内容を、もれなく正確に書き写したうえで、見出し・箇条書き・表を使って整理し直す。順番は分かりやすいように並べ替えてよい。
+- 手書きの読み取りにくい字は、前後の内容と医学用語から判断して正しく直す。どうしても読めない部分は［判読不能］と書く。
+- 資料に書かれていないことは付け足さない。明らかな誤記を直したときだけ、その場所に（※元の資料では「◯◯」）と書く。
+- 図やグラフは、文章や表で中身が分かるように説明する。
+- 化学式や単位は正確に。数式が必要なときだけ $ $ で囲む。
+
+出力の形式（Markdownのみ。前置きやあいさつは書かない）：
+1行目に「# 」で始まる短いタイトル、そのあとに「## 」の見出しごとに本文。表は | 区切りのMarkdown表。最後に「## ポイント」として国試で大事そうなところを3〜5行の箇条書きでまとめる（資料の内容からだけ選ぶ）。`;
+ const opts={modelTier:'complex',onText:({text})=>{box.innerHTML=`<p class="note"><span class="spin"></span> Claudeがノートを作っています…（${text.length}文字）</p>`}};
+ if(imgs.length)opts.images=imgs;
+ say('Claudeがノートを作っています…');
+ try{const res=await sample(prompt,opts);let t=String(res.text||'').trim().replace(/^```(markdown|md)?\s*|```\s*$/g,'').trim();if(!t)throw {code:'empty'};
+  r.clean=t.slice(0,60000);r.cleanAt=Date.now();r.cleanNote=notes.join('、');
+  const m=t.match(/^#\s+(.+)/);if(m&&(!r.title||r.autoTitle))r.title=m[1].trim().slice(0,80);
+  return true}
+ catch(e){console.warn(e);box.innerHTML=`<p class="warn">${e&&e.code==='not_granted'?'Claudeの利用が許可されていないため、まとめ直せませんでした。':e&&e.code==='rate_limited'?'いまは混み合っています。少し時間をおいて、もう一度「Claudeで綺麗にまとめ直す」を押してください。':'まとめ直せませんでした。もう一度お試しください。'}</p>`;return false}}
+async function runClean(r,tmpAids){
+ const box=$('#rcl');if(!box)return;const b=$('#rclean');if(b)b.disabled=true;
+ const ok=await cleanRef(r,box);
+ r.files=(r.files||[]).filter(a=>!a.tmp);for(const k of tmpAids||[])delete TMP[k];
+ if(ok){try{delete r.autoTitle;await saveRef(r);toast('ノートを作りました')}catch(e){toast('ノートを保存できませんでした')}vRefView(REFS[r.id]||r)}
+ else{if(tmpAids&&tmpAids.length){delete r.autoTitle;try{await saveRef(r)}catch(e){}}if(b)b.disabled=false}}
 async function vRefs(){
  setNav('refs');
  if(!refReady()){app.innerHTML=`<h1>参考資料</h1><div class="empty">${capsDone?'参考資料は、claude.aiにサインインした状態で開くと使えます。':'読み込み中です…'}</div>`;return}
@@ -709,9 +758,15 @@ async function vRefView(r){
  app.innerHTML=`<p><a href="#refs">← 資料の一覧へ</a></p><h1>${esc(r.title)}</h1><p class="lead">${r.c>=0&&FIELDS[r.c]?fieldChip(r.c)+' ':''}${new Date(r.at).toLocaleString('ja-JP',{year:'numeric',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} 更新</p>
  ${u?`<p style="margin:0 0 16px">🔗 <a href="${esc(u)}" target="_blank" rel="noopener noreferrer" style="word-break:break-all">${esc(u)}</a></p>`:''}
  ${r.memo?`<div class="rmemo">${esc(r.memo)}</div>`:''}
+ ${r.clean?`<h2>まとめ直したノート</h2><div class="expl md" id="rnote" style="margin:0 0 8px">${md(r.clean)}</div><p class="note" style="margin:0 0 16px">Claudeが資料をもとに作ったノートです（${new Date(r.cleanAt).toLocaleDateString('ja-JP')}）。${r.cleanNote?'読めなかったもの：'+esc(r.cleanNote)+'。':''}大事なところは元の資料でも確かめてください。</p>`:''}
+ <div id="rcl"></div>
+ ${(ims.length||oth.length)&&r.clean?'<h2>元の資料</h2>':''}
  ${ims.length?`<div class="figs">${ims.map(a=>`<figure><img data-aid="${esc(a.aid)}" alt="${esc(a.name)}"><figcaption>${esc(a.name)}</figcaption></figure>`).join('')}</div>`:''}
  ${oth.length?`<div class="rfiles">${oth.map(a=>`<div class="item"><span class="ricon" aria-hidden="true">${fileIcon(a)}</span><div class="t"><b style="word-break:break-all">${esc(a.name)}</b><small>${esc(fmtSize(a.size))}</small></div><button class="btn sm ghost" data-aid="${esc(a.aid)}">${OFFLINE?'開く':'保存して開く'}</button></div>`).join('')}</div>`:''}
- <div class="row"><button class="btn ghost" id="redit">編集</button><button class="btn ghost" id="rdel">削除</button></div>`;
+ <div class="row">${canClean()&&(r.files||[]).some(cleanable)?`<button class="btn" id="rclean">${r.clean?'もう一度まとめ直す':'Claudeで綺麗にまとめ直す'}</button>`:''}${r.clean?'<button class="btn ghost" id="rcdel">ノートを消す</button>':''}<button class="btn ghost" id="redit">編集</button><button class="btn ghost" id="rdel">削除</button></div>`;
+ const nb=$('#rnote');if(nb)tex(nb);
+ const cb=$('#rclean');if(cb)cb.onclick=()=>runClean(r);
+ const cd=$('#rcdel');if(cd)cd.onclick=async()=>{if(!cd.dataset.c){cd.dataset.c=1;cd.textContent='本当にノートを消す';return}delete r.clean;delete r.cleanAt;delete r.cleanNote;try{await saveRef(r);toast('ノートを消しました')}catch(e){}vRefView(r)};
  for(const im of app.querySelectorAll('.figs img')){const a=ims.find(x=>x.aid===im.dataset.aid);refUrl(a).then(x=>{if(x)im.src=x})}
  app.querySelectorAll('.rfiles button').forEach(b=>b.onclick=()=>openRefFile(oth.find(a=>a.aid===b.dataset.aid)));
  $('#redit').onclick=()=>{vRefEdit(r);window.scrollTo(0,0)};
@@ -723,17 +778,24 @@ function vRefEdit(r0){
  app.innerHTML=`<p><a href="#refs" id="rback">← 資料の一覧へ</a></p><h1>${isNew?'資料を追加':'資料を編集'}</h1>
  <div class="rf"><label class="l" for="rt">タイトル</label><input type="text" id="rt" maxlength="80" placeholder="例：血液学 第3回 授業プリント" value="${esc(r.title)}">
  <label class="l" for="rc">分野</label><select id="rc"><option value="-1">その他・全般</option>${FIELDS.map((f,i)=>`<option value="${i}" ${r.c===i?'selected':''}>${esc(f.n)}</option>`).join('')}</select>
- <label class="l">写真・ファイル</label><p class="note" style="margin:0 0 6px">${OFFLINE?'写真・PDF・文書ファイルなど（1つ30MBまで）。':'写真は自動で縮小して保存します。PDFなどの写真以外のファイルは180KBまでです。'}</p>
+ <label class="l">写真・ファイル</label><p class="note" style="margin:0 0 6px">${OFFLINE?'写真・PDF・文書ファイルなど（1つ30MBまで）。':'写真は自動で縮小して保存します。PDFなどの写真以外のファイルは180KBまでです（Claudeでまとめ直す場合は、もっと大きいPDFも読み込めます）。'}</p>
  <div class="atts" id="ra"></div><label class="btn sm ghost" style="cursor:pointer">写真・ファイルを選ぶ<input type="file" id="rfile" multiple accept="image/*,.pdf,.txt,.md,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx" style="display:none"></label> <span id="rup" class="note"></span>
+ <div id="rask"></div>
  <label class="l" for="ru">リンク（URL）</label><input type="url" id="ru" placeholder="https://" value="${esc(r.url)}">
  <label class="l" for="rm">メモ</label><textarea id="rm" placeholder="覚えておきたいこと、資料の説明など">${esc(r.memo)}</textarea>
+ ${r.clean?`<label class="l" for="rcm">まとめ直したノート（Markdown）</label><textarea id="rcm" style="min-height:200px">${esc(r.clean)}</textarea>`:''}
  <div class="row" style="margin-top:14px"><button class="btn" id="rsave">保存</button><button class="btn ghost" id="rcancel">キャンセル</button></div></div>`;
- const draw=()=>{const el=$('#ra');el.innerHTML=r.files.map((a,i)=>`<div class="att">${a.type.startsWith('image/')?`<img data-i="${i}" alt="">`:fileIcon(a)}<span>${esc(a.name)}</span><button data-i="${i}" aria-label="${esc(a.name)}を外す">×</button></div>`).join('');
+ let draw=()=>{const el=$('#ra');el.innerHTML=r.files.map((a,i)=>`<div class="att">${a.type.startsWith('image/')?`<img data-i="${i}" alt="">`:fileIcon(a)}<span>${esc(a.name)}</span><button data-i="${i}" aria-label="${esc(a.name)}を外す">×</button></div>`).join('');
   el.querySelectorAll('button').forEach(b=>b.onclick=()=>{removed.push(...r.files.splice(+b.dataset.i,1));draw()});
   for(const im of el.querySelectorAll('img'))refUrl(r.files[+im.dataset.i]).then(u=>{if(u)im.src=u})};
- draw();
+ let want=null;const newC=()=>added.some(a=>r.files.includes(a)&&cleanable(a));
+ const ask=()=>{const el=$('#rask');if(!el)return;if(!canClean()||!newC()){el.innerHTML='';return}const big=r.files.some(a=>a.tmp);
+  el.innerHTML=`<div class="rmemo" style="white-space:normal;margin-top:12px"><b>Claudeで綺麗にまとめ直しますか？</b><p class="note" style="margin:6px 0 10px">写真やPDFの内容を読み取り、見出しや表で整理したノートを作ります。元の写真・ファイルもそのまま残ります。${big?'<br>大きいPDF（180KB超）は、まとめ直したノートとしてだけ保存できます。「そのまま保存」を選ぶと、そのPDFは保存されません。':''}</p><div class="seg" id="rwant"><button data-v="1" class="${want===true?'on':''}">まとめ直す</button><button data-v="0" class="${want===false?'on':''}">いいえ、そのまま保存</button></div></div>`;
+  el.querySelectorAll('#rwant button').forEach(b=>b.onclick=()=>{want=b.dataset.v==='1';ask()})};
+ const draw0=draw;draw=()=>{draw0();ask()};
+ draw();$('#rt').oninput=e=>delete e.target.dataset.auto;
  $('#rfile').onchange=async e=>{const fs=[...e.target.files];e.target.value='';const up=$('#rup');
-  for(const [i,f] of fs.entries()){up.innerHTML=`<span class="spin"></span> 保存中 ${i+1}/${fs.length}`;try{const a=await putRefFile(f);added.push(a);r.files.push(a);if(!r.title.trim()&&!$('#rt').value.trim())$('#rt').value=f.name.replace(/\.[^.]+$/,'').slice(0,80);draw()}catch(err){toast(err&&err.msg||`${f.name} を追加できませんでした`,4500)}}
+  for(const [i,f] of fs.entries()){up.innerHTML=`<span class="spin"></span> 保存中 ${i+1}/${fs.length}`;try{const a=await putRefFile(f);added.push(a);r.files.push(a);if(!r.title.trim()&&!$('#rt').value.trim()){$('#rt').value=f.name.replace(/\.[^.]+$/,'').slice(0,80);$('#rt').dataset.auto=1}draw()}catch(err){toast(err&&err.msg||`${f.name} を追加できませんでした`,4500)}}
   up.textContent=''};
  const leave=async()=>{for(const a of added)await delFile(a);r0?vRefView(r0):(location.hash='#refs',vRefs())};
  $('#rcancel').onclick=leave;$('#rback').onclick=e=>{e.preventDefault();leave()};
@@ -741,8 +803,14 @@ function vRefEdit(r0){
   r.title=$('#rt').value.trim();r.c=+$('#rc').value;r.url=$('#ru').value.trim();r.memo=$('#rm').value;
   if(r.url&&!/^https?:\/\//i.test(r.url))r.url='https://'+r.url;
   if(!r.title)r.title=r.files[0]?r.files[0].name.replace(/\.[^.]+$/,''):r.url?r.url.replace(/^https?:\/\//,'').slice(0,60):(r.memo.trim().split('\n')[0]||'').slice(0,40);
+  const rcm=$('#rcm');if(rcm){r.clean=rcm.value.trim();if(!r.clean){delete r.clean;delete r.cleanAt;delete r.cleanNote}}
   if(!r.title)return toast('タイトル・ファイル・リンク・メモのどれかを入れてください');
-  b.disabled=true;try{await saveRef(r);for(const a of removed)await delFile(a);toast('保存しました');vRefView(REFS[r.id]);window.scrollTo(0,0)}catch(e){b.disabled=false;toast('保存できませんでした');console.warn(e)}};
+  if(canClean()&&newC()&&want===null){$('#rask').scrollIntoView({block:'center'});return toast('Claudeでまとめ直すかどうかを選んでください')}
+  const autoT=!$('#rt').value.trim()||!!$('#rt').dataset.auto;
+  const tmp=r.files.filter(a=>a.tmp).map(a=>a.aid);
+  if(!want){for(const k of tmp)delete TMP[k];r.files=r.files.filter(a=>!a.tmp);if(tmp.length)toast('大きいPDFは保存されませんでした',3500)}
+  b.disabled=true;try{if(want&&autoT)r.autoTitle=true;const stored={...r,files:r.files.filter(a=>!a.tmp)};await saveRef(stored);REFS[r.id]=r;for(const a of removed)await delFile(a);
+   if(want){vRefView(r);window.scrollTo(0,0);runClean(r,tmp)}else{if(!tmp.length)toast('保存しました');vRefView(REFS[r.id]);window.scrollTo(0,0)}}catch(e){b.disabled=false;toast('保存できませんでした');console.warn(e)}};
 }
 
 /* ---------- routing ---------- */
