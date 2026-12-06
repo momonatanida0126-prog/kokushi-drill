@@ -684,8 +684,9 @@ const fmtSize=n=>n==null?'':n>1e6?(n/1e6).toFixed(1)+'MB':Math.max(1,n/1e3|0)+'K
 const safeUrl=u=>/^https?:\/\//i.test(u||'')?u:'';
 const TMP={};const canClean=()=>!OFFLINE&&!!sample;const cleanable=a=>a&&(a.type.startsWith('image/')||/pdf/.test(a.type));
 async function fileBlob(a){if(TMP[a.aid])return TMP[a.aid];const u=await refUrl(a);return u?(await fetch(u)).blob():null}
+let cmapsP=null;class JCMap{async fetch({name}){const m=await (cmapsP||(cmapsP=fetch('lib/cmaps.json').then(r=>r.json())));if(!m[name])throw new Error('cmap '+name);return {cMapData:Uint8Array.from(atob(m[name]),c=>c.charCodeAt(0)),compressionType:1}}}
 async function pdfLib(){if(!window.pdfjsLib)await loadScript('lib/pdf.min.js');pdfjsLib.GlobalWorkerOptions.workerSrc='lib/pdf.worker.min.js';return pdfjsLib}
-async function pdfRead(blob,maxImg){const L=await pdfLib();const doc=await L.getDocument({data:new Uint8Array(await blob.arrayBuffer()),cMapUrl:'lib/cmaps/',cMapPacked:true,isEvalSupported:false}).promise;
+async function pdfRead(blob,maxImg){const L=await pdfLib();const doc=await L.getDocument({data:new Uint8Array(await blob.arrayBuffer()),CMapReaderFactory:JCMap,useWorkerFetch:false,isEvalSupported:false}).promise;
  const texts=[],imgs=[];const n=Math.min(doc.numPages,40);
  for(let i=1;i<=n;i++){const pg=await doc.getPage(i);try{const tc=await pg.getTextContent();texts.push(tc.items.map(x=>x.str+(x.hasEOL?'\n':'')).join(''))}catch(e){texts.push('')}
   if(imgs.length<maxImg){const v0=pg.getViewport({scale:1});const v=pg.getViewport({scale:Math.min(2.5,1500/Math.max(v0.width,v0.height))});const c=document.createElement('canvas');c.width=v.width|0;c.height=v.height|0;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);await pg.render({canvasContext:x,viewport:v}).promise;imgs.push(await new Promise(ok=>c.toBlob(ok,'image/jpeg',.85)))}}
@@ -736,17 +737,16 @@ async function vRefs(){
  if(!refReady()){app.innerHTML=`<h1>参考資料</h1><div class="empty">${capsDone?'参考資料は、claude.aiにサインインした状態で開くと使えます。':'読み込み中です…'}</div>`;return}
  await loadRefs();if(location.hash!=='#refs')return;
  const all=Object.values(REFS).sort((a,b)=>(b.at||0)-(a.at||0));
- const cnt=i=>all.filter(r=>i==='all'||String(r.c)===String(i)).length;
+ const fOf=r=>FIELDS[r.c]?r.c:-1;const cnt=i=>all.filter(r=>i==='all'||String(fOf(r))===String(i)).length;
  const kw=refQ.trim().toLowerCase();
- const L=all.filter(r=>(refF==='all'||String(r.c)===String(refF))&&(!kw||[r.title,r.memo,r.url,...(r.files||[]).map(a=>a.name)].join(' ').toLowerCase().includes(kw)));
+ const L=all.filter(r=>(refF==='all'||String(fOf(r))===String(refF))&&(!kw||[r.title,r.memo,r.url,...(r.files||[]).map(a=>a.name)].join(' ').toLowerCase().includes(kw)));
  app.innerHTML=`<h1>参考資料</h1><p class="lead">授業のプリント、板書の写真、教科書のPDF、参考になるサイトのリンク、自分のメモなどをまとめて保存できます。${OFFLINE?'このスマホの中に保存されるので、電波がなくても見られます。':'claude.aiにサインインしていれば、パソコンでもスマホでも同じ資料を見られます。'}</p>
- <div class="row" style="margin-bottom:14px"><button class="btn" id="radd">＋ 資料を追加</button></div>
- ${all.length?`<div class="seg" id="rfil" style="margin-bottom:10px">${[['all','すべて'],...FIELDS.map((f,i)=>[i,f.s]),[-1,'その他']].filter(([v])=>v==='all'||cnt(v)).map(([v,t])=>`<button data-v="${v}" class="${String(refF)===String(v)?'on':''}">${esc(t)} <span class="num">${cnt(v)}</span></button>`).join('')}</div>
+  ${`<div class="seg" id="rfil" style="margin-bottom:14px">${[['all','すべて'],...FIELDS.map((f,i)=>[i,f.s]),[-1,'その他']].map(([v,t])=>`<button data-v="${v}" class="${String(refF)===String(v)?'on':''}" aria-pressed="${String(refF)===String(v)}">${esc(t)} <span class="num">${cnt(v)}</span></button>`).join('')}</div>
  <input type="search" class="rsearch" id="rq" placeholder="キーワードで探す（タイトル・メモ・ファイル名）" value="${esc(refQ)}" style="margin-bottom:12px">
- <div class="list" id="rlist">${L.length?L.map(r=>{const im=(r.files||[]).find(a=>a.type.startsWith('image/'));const fa=(r.files||[])[0];
-  return `<div class="item" data-id="${esc(r.id)}" style="cursor:pointer">${im?`<img class="rthumb" data-aid="${esc(im.aid)}" alt="">`:`<span class="ricon" aria-hidden="true">${fa?fileIcon(fa):r.url?'🔗':'🗒'}</span>`}<div class="t"><b>${esc(r.title)}</b> ${r.c>=0&&FIELDS[r.c]?fieldChip(r.c):''}<small>${esc((r.memo||r.url||'').replace(/\n/g,' ').slice(0,80))}</small><small>${new Date(r.at).toLocaleDateString('ja-JP')}${r.files&&r.files.length?`・ファイル${r.files.length}件`:''}${r.url?'・リンクあり':''}</small></div></div>`}).join(''):'<div class="empty">見つかりませんでした。</div>'}</div>`
- :'<div class="empty">まだ資料はありません。「＋ 資料を追加」から、写真・PDF・リンク・メモを保存できます。</div>'}`;
- $('#radd').onclick=()=>vRefEdit(null);
+ <div class="row" style="margin-bottom:14px"><button class="btn" id="radd">${refF==='all'?'＋ 資料を追加':'＋ この分野に資料を追加'}</button></div>
+ ${refF!=='all'?`<h2 style="margin-top:4px">${esc(refF==='-1'||refF===-1?'その他・全般':FIELDS[+refF].n)}</h2>`:''}<div class="list" id="rlist">${L.length?(refF==='all'?refGroups(L):L).map(r=>r.hd?`<h3 style="margin:12px 0 0;color:var(--navy)">${esc(r.hd)}</h3>`:(r=>{const im=(r.files||[]).find(a=>a.type.startsWith('image/'));const fa=(r.files||[])[0];
+  return `<div class="item" data-id="${esc(r.id)}" style="cursor:pointer">${im?`<img class="rthumb" data-aid="${esc(im.aid)}" alt="">`:`<span class="ricon" aria-hidden="true">${fa?fileIcon(fa):r.url?'🔗':'🗒'}</span>`}<div class="t"><b>${esc(r.title)}</b> ${r.c>=0&&FIELDS[r.c]?fieldChip(r.c):''}<small>${esc((r.memo||r.url||'').replace(/\n/g,' ').slice(0,80))}</small><small>${new Date(r.at).toLocaleDateString('ja-JP')}${r.files&&r.files.length?`・ファイル${r.files.length}件`:''}${r.url?'・リンクあり':''}</small></div></div>`})(r)).join(''):`<div class="empty">${all.length&&kw?'見つかりませんでした。':refF==='all'?'まだ資料はありません。「＋ 資料を追加」から、写真・PDF・リンク・メモを保存できます。':'この分野の資料はまだありません。「＋ この分野に資料を追加」から保存できます。'}</div>`}</div>`}`;
+ $('#radd').onclick=()=>vRefEdit(null,refF==='all'?-1:+refF);
  app.querySelectorAll('#rfil button').forEach(b=>b.onclick=()=>{refF=b.dataset.v;vRefs()});
  const rq=$('#rq');if(rq)rq.oninput=e=>{refQ=e.target.value;clearTimeout(vRefs.t);vRefs.t=setTimeout(async()=>{const pos=rq.selectionStart;await vRefs();const n=$('#rq');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(e){}}},250)};
  app.querySelectorAll('#rlist .item').forEach(el=>el.onclick=()=>{vRefView(REFS[el.dataset.id]);window.scrollTo(0,0)});
@@ -772,9 +772,10 @@ async function vRefView(r){
  $('#redit').onclick=()=>{vRefEdit(r);window.scrollTo(0,0)};
  const d=$('#rdel');d.onclick=async()=>{if(!d.dataset.c){d.dataset.c=1;d.textContent='本当に削除する';d.style.color='var(--ng)';d.style.borderColor='var(--ng)';return}d.disabled=true;try{await delRef(r);toast('削除しました');location.hash='#refs';vRefs()}catch(e){d.disabled=false;toast('削除できませんでした')}};
 }
-function vRefEdit(r0){
+function refGroups(L){const out=[];for(const i of [...FIELDS.keys(),-1]){const g=L.filter(r=>(FIELDS[r.c]?r.c:-1)===i);if(g.length)out.push({hd:i<0?'その他・全般':FIELDS[i].n},...g)}return out}
+function vRefEdit(r0,preC=-1){
  setNav('refs');
- const isNew=!r0;const r=r0?JSON.parse(JSON.stringify(r0)):{id:newId(),title:'',c:-1,url:'',memo:'',files:[]};const added=[],removed=[];
+ const isNew=!r0;const r=r0?JSON.parse(JSON.stringify(r0)):{id:newId(),title:'',c:preC,url:'',memo:'',files:[]};const added=[],removed=[];
  app.innerHTML=`<p><a href="#refs" id="rback">← 資料の一覧へ</a></p><h1>${isNew?'資料を追加':'資料を編集'}</h1>
  <div class="rf"><label class="l" for="rt">タイトル</label><input type="text" id="rt" maxlength="80" placeholder="例：血液学 第3回 授業プリント" value="${esc(r.title)}">
  <label class="l" for="rc">分野</label><select id="rc"><option value="-1">その他・全般</option>${FIELDS.map((f,i)=>`<option value="${i}" ${r.c===i?'selected':''}>${esc(f.n)}</option>`).join('')}</select>
@@ -809,7 +810,7 @@ function vRefEdit(r0){
   const autoT=!$('#rt').value.trim()||!!$('#rt').dataset.auto;
   const tmp=r.files.filter(a=>a.tmp).map(a=>a.aid);
   if(!want){for(const k of tmp)delete TMP[k];r.files=r.files.filter(a=>!a.tmp);if(tmp.length)toast('大きいPDFは保存されませんでした',3500)}
-  b.disabled=true;try{if(want&&autoT)r.autoTitle=true;const stored={...r,files:r.files.filter(a=>!a.tmp)};await saveRef(stored);REFS[r.id]=r;for(const a of removed)await delFile(a);
+  b.disabled=true;try{if(want&&autoT)r.autoTitle=true;const stored={...r,files:r.files.filter(a=>!a.tmp)};await saveRef(stored);r.at=stored.at;REFS[r.id]=r;for(const a of removed)await delFile(a);
    if(want){vRefView(r);window.scrollTo(0,0);runClean(r,tmp)}else{if(!tmp.length)toast('保存しました');vRefView(REFS[r.id]);window.scrollTo(0,0)}}catch(e){b.disabled=false;toast('保存できませんでした');console.warn(e)}};
 }
 
