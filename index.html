@@ -660,22 +660,29 @@ const idb=(st,mode,fn)=>IDB().then(d=>new Promise((ok,ng)=>{const t=d.transactio
 const refReady=()=>OFFLINE||!!db;
 async function loadRefs(){if(refsLoaded||!OFFLINE)return;try{const a=await idb('refs','readonly',s=>s.getAll());for(const r of a||[])REFS[r.id]=r}catch(e){console.warn('idb',e)}refsLoaded=true}
 async function saveRef(r){r.at=Date.now();REFS[r.id]=r;if(OFFLINE)return idb('refs','readwrite',s=>s.put(r));return db.doc(`data/users/${uid}/ref-${r.id}`).set({kind:'ref',...r})}
-async function delFile(a){if(a.tmp){delete TMP[a.aid];if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}return}if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}delete ATT[a.aid];try{if(OFFLINE)await idb('files','readwrite',s=>s.delete(a.aid));else await db.doc(`data/users/${uid}/att-${a.aid}`).delete()}catch(e){}}
+async function delFile(a){if(a.tmp){delete TMP[a.aid];if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}return}if(RURL[a.aid]){URL.revokeObjectURL(RURL[a.aid]);delete RURL[a.aid]}delete ATT[a.aid];try{if(OFFLINE)await idb('files','readwrite',s=>s.delete(a.aid));else if(a.blob)await delBlob(a.aid);else await db.doc(`data/users/${uid}/att-${a.aid}`).delete()}catch(e){}}
 async function delRef(r){delete REFS[r.id];for(const a of r.files||[])await delFile(a);if(OFFLINE)return idb('refs','readwrite',s=>s.delete(r.id));return db.doc(`data/users/${uid}/ref-${r.id}`).delete()}
-async function putRefFile(f){
+const MAXON=20e6,MAXOFF=100e6,CH=180000;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function dbTry(fn){for(let k=0;;k++){try{return await fn()}catch(e){const c=e&&e.code;if(k<6&&(c==='resource_exhausted'||c==='unavailable')){await sleep(400*2**k+Math.random()*300);continue}throw e}}}
+const blobRef=aid=>db.doc(`data/users/${uid}/blob-${aid}`);
+async function putBlob(aid,blob,prog){const d=await readAs(blob,'readAsDataURL');const b64=d.slice(d.indexOf(',')+1);const n=Math.ceil(b64.length/CH)||1;
+ for(let i=0;i<n;i++){await dbTry(()=>blobRef(aid).collection('c').doc(String(i)).set({d:b64.slice(i*CH,(i+1)*CH)}));prog&&prog((i+1)/n)}
+ await dbTry(()=>blobRef(aid).set({kind:'blob',n,type:blob.type||'application/octet-stream',size:blob.size,at:Date.now()}))}
+async function getBlob(aid){const m=await dbTry(()=>blobRef(aid).get());if(!m.exists)return null;const {n,type}=m.data();const parts=new Array(n);
+ for(let i=0;i<n;i+=6)await Promise.all(Array.from({length:Math.min(6,n-i)},(_,k)=>dbTry(()=>blobRef(aid).collection('c').doc(String(i+k)).get()).then(x=>{parts[i+k]=x.exists?x.data().d:''})));
+ const bin=atob(parts.join(''));const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return new Blob([u],{type})}
+async function delBlob(aid){try{const m=await blobRef(aid).get();const n=m.exists?m.data().n:0;for(let i=0;i<n;i++)await dbTry(()=>blobRef(aid).collection('c').doc(String(i)).delete());await blobRef(aid).delete()}catch(e){}}
+async function putRefFile(f,prog){
  const isImg=f.type.startsWith('image/');
- if(OFFLINE){
-  if(f.size>30e6)throw {msg:`${f.name} は大きすぎます（30MBまで）`};
-  let blob=f,type=f.type||'application/octet-stream';
-  if(isImg&&f.size>1.5e6){try{const d=await shrinkTo(f,2200,.85);blob=await (await fetch(d)).blob();type='image/jpeg'}catch(e){}}
-  const a={aid:newId(),name:f.name.slice(0,80),type,size:blob.size};
-  await idb('files','readwrite',s=>s.put({aid:a.aid,blob}));return a}
- let data;if(isImg)data=await shrink(f);
- else{if(f.size>180000){if(canClean()&&/pdf/.test(f.type)&&f.size<=30e6){const a={aid:newId(),name:f.name.slice(0,80),type:'application/pdf',size:f.size,tmp:true};TMP[a.aid]=f;return a}throw {msg:`${f.name} は大きすぎます（このページでは180KBまで。スマホ版なら30MBまで保存できます）`}}data=await readAs(f,'readAsDataURL')}
- const a={aid:newId(),name:f.name.slice(0,80),type:isImg?'image/jpeg':(f.type||'application/octet-stream')};
- await db.doc(`data/users/${uid}/att-${a.aid}`).set({data});ATT[a.aid]=data;return a}
+ let blob=f,type=f.type||'application/octet-stream';
+ if(isImg&&f.size>1.5e6){try{const d=await shrinkTo(f,2200,.85);blob=await (await fetch(d)).blob();type='image/jpeg'}catch(e){}}
+ const a={aid:newId(),name:f.name.slice(0,80),type,size:blob.size};
+ if(OFFLINE){if(blob.size>MAXOFF)throw {msg:`${f.name} は大きすぎます（1つ100MBまで）`};await idb('files','readwrite',s=>s.put({aid:a.aid,blob}));return a}
+ if(blob.size>MAXON){if(canClean()&&/pdf/.test(type)&&blob.size<=100e6){a.tmp=true;TMP[a.aid]=blob;return a}throw {msg:`${f.name} は大きすぎます（このページでは1つ20MBまで。スマホ版なら100MBまで保存できます）`}}
+ a.blob=true;try{await putBlob(a.aid,blob,prog)}catch(e){await delBlob(a.aid);throw e&&e.code==='quota_exceeded'?{msg:'保存容量がいっぱいです。使っていない資料を削除してから、もう一度お試しください'}:e}return a}
 function shrinkTo(file,m,q){return new Promise((ok,ng)=>{const u=URL.createObjectURL(file);const im=new Image();im.onload=()=>{const sc=Math.min(1,m/Math.max(im.width,im.height));const c=document.createElement('canvas');c.width=im.width*sc|0;c.height=im.height*sc|0;c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);ok(c.toDataURL('image/jpeg',q))};im.onerror=e=>{URL.revokeObjectURL(u);ng(e)};im.src=u})}
-async function refUrl(a){if(TMP[a.aid])return RURL[a.aid]||(RURL[a.aid]=URL.createObjectURL(TMP[a.aid]));if(!OFFLINE)return getAtt(a);if(RURL[a.aid])return RURL[a.aid];try{const x=await idb('files','readonly',s=>s.get(a.aid));if(x&&x.blob)return RURL[a.aid]=URL.createObjectURL(x.blob)}catch(e){}return null}
+async function refUrl(a){if(TMP[a.aid])return RURL[a.aid]||(RURL[a.aid]=URL.createObjectURL(TMP[a.aid]));if(!OFFLINE){if(a.blob){if(RURL[a.aid])return RURL[a.aid];const b=await getBlob(a.aid);return b?(RURL[a.aid]=URL.createObjectURL(b)):null}return getAtt(a)}if(RURL[a.aid])return RURL[a.aid];try{const x=await idb('files','readonly',s=>s.get(a.aid));if(x&&x.blob)return RURL[a.aid]=URL.createObjectURL(x.blob)}catch(e){}return null}
 async function openRefFile(a){const u=await refUrl(a);if(!u)return toast('ファイルを読み込めませんでした');
  if(OFFLINE){const l=document.createElement('a');l.href=u;l.target='_blank';l.rel='noopener';if(!/pdf|image|text/.test(a.type))l.download=a.name;document.body.appendChild(l);l.click();l.remove();return}
  try{const b=await (await fetch(u)).blob();await saveFile({filename:a.name,data:b});toast('ファイルを保存しました')}catch(e){toast(e&&e.code==='declined'?'保存をキャンセルしました':'ファイルを保存できませんでした')}}
@@ -779,7 +786,7 @@ function vRefEdit(r0,preC=-1){
  app.innerHTML=`<p><a href="#refs" id="rback">← 資料の一覧へ</a></p><h1>${isNew?'資料を追加':'資料を編集'}</h1>
  <div class="rf"><label class="l" for="rt">タイトル</label><input type="text" id="rt" maxlength="80" placeholder="例：血液学 第3回 授業プリント" value="${esc(r.title)}">
  <label class="l" for="rc">分野</label><select id="rc"><option value="-1">その他・全般</option>${FIELDS.map((f,i)=>`<option value="${i}" ${r.c===i?'selected':''}>${esc(f.n)}</option>`).join('')}</select>
- <label class="l">写真・ファイル</label><p class="note" style="margin:0 0 6px">${OFFLINE?'写真・PDF・文書ファイルなど（1つ30MBまで）。':'写真は自動で縮小して保存します。PDFなどの写真以外のファイルは180KBまでです（Claudeでまとめ直す場合は、もっと大きいPDFも読み込めます）。'}</p>
+ <label class="l">写真・ファイル</label><p class="note" style="margin:0 0 6px">${OFFLINE?'写真・PDF・文書ファイルなど（1つ100MBまで）。':'写真・PDF・文書ファイルなど（1つ20MBまで）。大きい写真は自動で縮小します。'}</p>
  <div class="atts" id="ra"></div><label class="btn sm ghost" style="cursor:pointer">写真・ファイルを選ぶ<input type="file" id="rfile" multiple accept="image/*,.pdf,.txt,.md,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx" style="display:none"></label> <span id="rup" class="note"></span>
  <div id="rask"></div>
  <label class="l" for="ru">リンク（URL）</label><input type="url" id="ru" placeholder="https://" value="${esc(r.url)}">
@@ -791,12 +798,12 @@ function vRefEdit(r0,preC=-1){
   for(const im of el.querySelectorAll('img'))refUrl(r.files[+im.dataset.i]).then(u=>{if(u)im.src=u})};
  let want=null;const newC=()=>added.some(a=>r.files.includes(a)&&cleanable(a));
  const ask=()=>{const el=$('#rask');if(!el)return;if(!canClean()||!newC()){el.innerHTML='';return}const big=r.files.some(a=>a.tmp);
-  el.innerHTML=`<div class="rmemo" style="white-space:normal;margin-top:12px"><b>Claudeで綺麗にまとめ直しますか？</b><p class="note" style="margin:6px 0 10px">写真やPDFの内容を読み取り、見出しや表で整理したノートを作ります。元の写真・ファイルもそのまま残ります。${big?'<br>大きいPDF（180KB超）は、まとめ直したノートとしてだけ保存できます。「そのまま保存」を選ぶと、そのPDFは保存されません。':''}</p><div class="seg" id="rwant"><button data-v="1" class="${want===true?'on':''}">まとめ直す</button><button data-v="0" class="${want===false?'on':''}">いいえ、そのまま保存</button></div></div>`;
+  el.innerHTML=`<div class="rmemo" style="white-space:normal;margin-top:12px"><b>Claudeで綺麗にまとめ直しますか？</b><p class="note" style="margin:6px 0 10px">写真やPDFの内容を読み取り、見出しや表で整理したノートを作ります。元の写真・ファイルもそのまま残ります。${big?'<br>20MBを超えるPDFは、まとめ直したノートとしてだけ保存できます。「そのまま保存」を選ぶと、そのPDFは保存されません。':''}</p><div class="seg" id="rwant"><button data-v="1" class="${want===true?'on':''}">まとめ直す</button><button data-v="0" class="${want===false?'on':''}">いいえ、そのまま保存</button></div></div>`;
   el.querySelectorAll('#rwant button').forEach(b=>b.onclick=()=>{want=b.dataset.v==='1';ask()})};
  const draw0=draw;draw=()=>{draw0();ask()};
  draw();$('#rt').oninput=e=>delete e.target.dataset.auto;
  $('#rfile').onchange=async e=>{const fs=[...e.target.files];e.target.value='';const up=$('#rup');
-  for(const [i,f] of fs.entries()){up.innerHTML=`<span class="spin"></span> 保存中 ${i+1}/${fs.length}`;try{const a=await putRefFile(f);added.push(a);r.files.push(a);if(!r.title.trim()&&!$('#rt').value.trim()){$('#rt').value=f.name.replace(/\.[^.]+$/,'').slice(0,80);$('#rt').dataset.auto=1}draw()}catch(err){toast(err&&err.msg||`${f.name} を追加できませんでした`,4500)}}
+  for(const [i,f] of fs.entries()){up.innerHTML=`<span class="spin"></span> 保存中 ${i+1}/${fs.length}`;try{const a=await putRefFile(f,x=>{up.innerHTML=`<span class="spin"></span> 保存中 ${i+1}/${fs.length}（${Math.round(x*100)}%）`});added.push(a);r.files.push(a);if(!r.title.trim()&&!$('#rt').value.trim()){$('#rt').value=f.name.replace(/\.[^.]+$/,'').slice(0,80);$('#rt').dataset.auto=1}draw()}catch(err){toast(err&&err.msg||`${f.name} を追加できませんでした`,4500)}}
   up.textContent=''};
  const leave=async()=>{for(const a of added)await delFile(a);r0?vRefView(r0):(location.hash='#refs',vRefs())};
  $('#rcancel').onclick=leave;$('#rback').onclick=e=>{e.preventDefault();leave()};
